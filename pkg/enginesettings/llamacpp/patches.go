@@ -323,6 +323,12 @@ var PatchSwitches = []PatchSwitch{
 		Doc: "Prompt reading of Qwen4 models whose hyper-connection mix stores its down and inject weights as two tensors (the layout of the public NVFP4 file): the norm, both matmuls, the gate and the stream mix run as one operation that the model graph builder emits, so the mix reads the stream once. The output is bit-identical to the upstream nodes. Auto runs it on DGX Spark (GB10) and Jetson Thor, where prompts of 4K and 16K tokens were 19% and 5% faster and decode was unchanged. On runs it on every NVIDIA GPU. Off runs the upstream nodes. Files that keep the down and inject weights in one tensor are not changed by this switch: they keep the fusion of the hc_norm switch.",
 	},
 	{
+		Row:    RowPrompts,
+		Option: "localai_ext_hc_gate_mma", Env: "LLAMA_LOCALAI_EXT_HC_GATE_MMA",
+		Patch: "ggml-ext/core/localai-ext-switches.h", Default: PatchAuto, Hardware: "NVIDIA CUDA",
+		Doc: "Prompt reading of Qwen4 models, inside the mix operation of localai_ext_hc_pre: the integer dot products of the gate (a Q8_0 weight of 256 columns) run on the int8 tensor cores instead of dp4a instructions, and the kernel reads each group of weight rows once for up to 256 tokens. Both kernels add the same integer block sums in the same order, so the output is bit-identical. Auto runs it on Jetson Thor for prompt batches of 1024 tokens or more, where prompts of 4K and 16K tokens were read 2.7% faster; smaller batches keep the dp4a kernel. DGX Spark (GB10) keeps the dp4a kernel, which measured 1.7% to 1.9% faster there. On runs it for every batch on every NVIDIA GPU with int8 tensor cores (Ampere or newer) where the mix operation runs. Off keeps the dp4a kernel. No effect when localai_ext_hc_pre is off.",
+	},
+	{
 		Row: RowPrompts, ChangesOutput: true, Maximum: true,
 		Quality: "Mean KL 0.039 at a 4K and 0.053 at a 16K context against the default output, the same top token at 93.4% and 93.4%; a change of the batch size alone gives 0.040 and 0.053 on the same text (Qwen4-35B-A3B).",
 		Option:  "localai_int8_dense_wide", Env: "LLAMA_LOCALAI_INT8_DENSE_WIDE",
@@ -341,6 +347,49 @@ var PatchSwitches = []PatchSwitch{
 		ChangesOutput: true,
 		Quality:       "The standalone test matched compact and indexed results across 28 layers with synthetic activations. Output differences against the standard kernel are unmeasured.",
 		Doc:           "Experimental single-token MXFP4 expert projections on DGX Spark for NemoChonk Nano 95B-A7B. Off by default. A different summation order can change the generated text.",
+	},
+	{
+		Row:    RowPrompts,
+		Option: "localai_softcap_relu_sqr", Env: "LLAMA_LOCALAI_SOFTCAP_RELU_SQR",
+		Patch: "0154-cuda-softcap-relu-sqr-fusion.patch", Default: PatchAuto, Hardware: "NVIDIA CUDA",
+		Doc: "Prompt processing of Nemotron and NemoChonk models, whose expert layers use a clamped squared ReLU: the five graph nodes (scale, tanh, scale, relu, square) run as one kernel, so the activation is read and written once instead of twice. The same float operations run in the same order, so the output is bit-identical (the same greedy text and the same logits on Jetson Thor). Auto runs it on DGX Spark (GB10) and Jetson Thor, where prompts of 512, 4,096 and 16,384 tokens of NemoChonk Nano 95B-A7B were 5.4% to 6.3% faster on GB10 and 2.5% to 3.4% faster on Thor, in every round, and decode was unchanged. On runs it on every NVIDIA GPU. Off runs the two older fusions.",
+	},
+	{
+		Row:    RowReplies,
+		Option: "localai_mmq_few_dense", Env: "LLAMA_LOCALAI_MMQ_FEW_DENSE",
+		Patch: "0155-cuda-mmq-few-dense.patch", Default: PatchOn, Hardware: "NVIDIA Thor",
+		Doc: "Reply speed on Jetson Thor with 4 to 16 sequences or verify tokens in one step, for dense (not expert) weights stored as Q8_0 or Q6_K: the few-row matrix multiplication first prefetches the weight rows of its block into the cache in address order, which the upstream kernel does on DGX Spark (GB10) only. The sums and their order do not change, so the output is bit-identical. On Jetson Thor these matrix products ran 1% to 16% faster with 4 to 8 sequences. It runs for weights of 6 MiB or more: Q8_0 with up to 16 sequences, Q6_K with up to 8 sequences and rows of up to 4096 values; the other shapes measured slower or the same and keep the upstream code. Off runs the upstream kernel. Other GPUs, DGX Spark and the RTX 5090 included, are not changed.",
+	},
+	{
+		Row: RowReplies, ChangesOutput: true,
+		Quality: "Not bit-identical: against the default kernels the largest relative difference of a matrix product was 2.9e-04 with 4 to 8 columns and 3.1e-07 with 9 to 24 columns; a greedy reply can differ.",
+		Option:  "localai_mmq_few_short", Env: "LLAMA_LOCALAI_MMQ_FEW_SHORT",
+		Patch: "0156-cuda-mmq-few-short.patch", Default: PatchAuto, Hardware: "NVIDIA GB10 and Thor",
+		Doc: "Reply and prompt speed with several tokens in one step (decoding sequences, the verify batch of a draft, a small prompt chunk), for dense (not expert) weights stored as Q8_0 or Q6_K whose rows are shorter than 2048 values, such as the output projection of an attention block with a narrow inner width or the down projection of a shared expert: these rows run on the few-row matrix multiplication, where the mat-vec kernel (up to 8 tokens) and the batch kernel (9 to 24 tokens) ran before. Jetson Thor: from 4 tokens, where these matrix products ran 17% to 560% faster and models decoded up to 1.9% faster with 4 to 16 sequences; Automatic runs it there. DGX Spark (GB10): from 9 tokens, where these matrix products ran 39% to 135% faster but models ran the same within the noise, so it runs there only when the option is on. The kernels round differently, so the last bits of the output can differ. Off runs the upstream kernels. Other GPUs, the RTX 5090 included, are not changed.",
+	},
+	{
+		Row:    RowReplies,
+		Option: "localai_result_batch", Env: "LLAMA_LOCALAI_RESULT_BATCH",
+		Patch: "0250-server-result-batch.patch", Default: PatchOn, Hardware: "Every backend",
+		Doc: "The tokens that one decode step makes for the running requests reach the response streams together: one lock and one wake-up per step, where upstream takes the lock and wakes every waiting stream once for each request. The tokens and their order are the same. Off sends each token at once, as upstream does.",
+	},
+	{
+		Row:    RowReplies,
+		Option: "localai_yield_park", Env: "LLAMA_LOCALAI_YIELD_PARK",
+		Patch: "0251-server-yield-park.patch", Default: PatchAuto, Hardware: "GPU that shares memory with the CPU",
+		Doc: "A decode step runs while a helper thread answers metrics and slot queries. When the step ends and the helper holds no task, the server starts the next step without waking the helper and waiting for its answer. The queries are answered as before and the output is the same. On by default on a GPU that shares its memory with the CPU (DGX Spark, Jetson Thor), where it was measured; off elsewhere, which keeps the upstream hand-over.",
+	},
+	{
+		Row:    RowReplies,
+		Option: "localai_kpool_reuse", Env: "LLAMA_LOCALAI_KPOOL_REUSE",
+		Patch: "0253-memory-kpool-state-reuse.patch", Default: PatchOn, Hardware: "Every backend",
+		Doc: "Models with a pooled indexer (Qwen4): each decode step built its list of the pools to compute again in new vectors with one entry for every cell of the context, and cleared them. The server now keeps these vectors from one step to the next. The pools that a step computes are the same, so the output is the same. Off allocates and clears the vectors in every step, as before.",
+	},
+	{
+		Row:    RowReplies,
+		Option: "localai_kv_pad", Env: "LLAMA_LOCALAI_KV_PAD",
+		Patch: "0310-kv-pad-per-sequence.patch", Default: PatchOn, Hardware: "Every backend",
+		Doc: "With several parallel requests, the window that each step attends over is rounded up to a multiple of 256 cells, and the pool list of a Qwen4 indexer to 64 pools. Eight requests cross one of these roundings every 32 steps, and the server then builds the step again and runs it once without its captured graph: a step of +40 ms on a 55 ms step. The roundings now grow with the number of parallel requests (up to 2048 cells), so this happens about every 128 steps. The padded cells are masked, so the output is the same. One request keeps the upstream rounding. On by default on a GPU that shares its memory with the CPU (DGX Spark, Jetson Thor), where it was measured; every other load keeps the upstream rounding until it is measured there. Off uses the upstream rounding.",
 	},
 }
 
